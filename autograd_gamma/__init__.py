@@ -11,6 +11,9 @@ from scipy.special import (
     gammainccinv as _scipy_gammainccinv,
     gammaincinv as _scipy_gammaincinv,
     betaincinv as _scipy_betaincinv,
+    betaln as _scipy_betaln,
+    xlogy as _scipy_xlogy,
+    xlog1py as _scipy_xlog1py,
 )
 
 __all__ = [
@@ -52,6 +55,37 @@ def gammaincln(a, x):
 @primitive
 def betaincln(a, b, x):
     return np.log(np.clip(betainc(a, b, x), LOG_EPISILON, 1 - LOG_EPISILON))
+
+
+def beta_log_pdf(a, b, x):
+    """
+    Log-density of the Beta(a, b) distribution, evaluated in log space.
+
+    The direct density expression
+
+        x ** (a - 1) * (1 - x) ** (b - 1) / beta(a, b)
+
+    evaluates the numerator and the beta function separately.  When both
+    shape parameters are large the two factors and ``beta(a, b)`` can all
+    underflow to zero even though the density itself is perfectly
+    representable (e.g. Beta(1000, 1000) has density ~= 35.7 at x = 0.5,
+    while ``0.5**999 * 0.5**999`` and ``beta(1000, 1000)`` are both 0.0 in
+    float64).  That produced 0/0 NaN gradients for ``betainc`` and
+    ``betaincinv``.  Summing the log terms (with ``xlogy``/``xlog1py`` so
+    the boundaries 0 and 1 are handled) and subtracting ``betaln`` keeps the
+    derivative finite for every shape regime where the density is
+    representable, and matches ``scipy.stats.beta.pdf`` to machine precision
+    in the regular parameter range.
+    """
+    return (
+        _scipy_xlogy(a - 1, x)
+        + _scipy_xlog1py(b - 1, -x)
+        - _scipy_betaln(a, b)
+    )
+
+
+def beta_pdf(a, b, x):
+    return np.exp(beta_log_pdf(a, b, x))
 
 
 def central_difference_of_(f, argnum=0):
@@ -187,7 +221,7 @@ defvjp(
     central_difference_of_(betainc, argnum=0),
     central_difference_of_(betainc, argnum=1),
     lambda ans, a, b, x: unbroadcast_f(
-        x, lambda g: g * np.power(x, a - 1) * np.power(1 - x, b - 1) / beta(a, b)
+        x, lambda g: g * beta_pdf(a, b, x)
     ),
 )
 
@@ -196,7 +230,8 @@ defvjp(
     central_difference_of_(betaincinv, argnum=0),
     central_difference_of_(betaincinv, argnum=1),
     lambda ans, a, b, y: unbroadcast_f(
-        y, lambda g: g * 1/(np.power(betaincinv(a,b,y), a - 1) * np.power(1 - betaincinv(a,b,y), b - 1) / beta(a, b))
+        y,
+        lambda g: g / beta_pdf(a, b, _scipy_betaincinv(a, b, y)),
     ),
 )
 
@@ -208,9 +243,7 @@ defvjp(
     lambda ans, a, b, x: unbroadcast_f(
         x,
         lambda g: g
-        * np.power(x, a - 1)
-        * np.power(1 - x, b - 1)
-        / beta(a, b)
-        / betainc(a, b, x),
+        * beta_pdf(a, b, x)
+        / _scipy_betainc(a, b, x),
     ),
 )
