@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import numpy as _np
 from autograd.extend import primitive, defvjp
 from autograd import numpy as np
 from autograd.scipy.special import gammaln, beta
@@ -30,6 +31,74 @@ __all__ = [
 
 LOG_EPISILON = 1e-35
 MACHINE_EPISLON_POWER = np.finfo(float).eps ** (1 / 3)
+
+# Relative step for the shape-direction finite difference.  The shape
+# parameter can be as small as 1e-8 (and every stencil point must stay in the
+# a > 0 domain), so the absolute 1e-7 floor used by the generic central
+# difference is both too large (it steps across a = 0 and yields NaN) and
+# badly scaled.  A relative step keeps the 4th-order stencil accurate to well
+# within 1e-5 relative even at a = 1e-8, while staying safely inside the domain.
+SHAPE_DERIVATIVE_REL_STEP = 1e-3
+
+
+def gammaincc_shape_derivative(a, x):
+    """
+    Derivative of the regularized upper incomplete gamma with respect to its
+    shape parameter, ``d gammaincc(a, x) / d a``.
+
+    A domain-safe, scale-adaptive 5-point central difference is evaluated on
+    the raw scipy routine.  ``a`` and ``x`` may be scalars or arrays and are
+    broadcast together; the result has the broadcast shape.
+
+    Because ``gammainc(a, x) + gammaincc(a, x) == 1``, the lower-gamma shape
+    derivative is the exact negation of this value.  Sharing one estimate
+    between the two VJPs makes the complementary gradients sum to zero (to
+    machine precision) instead of accumulating two independent finite
+    differences.
+    """
+    A = _np.asarray(a, dtype=float)
+    X = _np.asarray(x, dtype=float)
+    A, X = _np.broadcast_arrays(A, X)
+
+    delta = A * SHAPE_DERIVATIVE_REL_STEP
+    # Use the realized floating-point spacing, matching the trick in
+    # ``central_difference_of_`` so the stencil matches the values scipy sees.
+    delta = (A + delta) - A
+
+    return (
+        -_scipy_gammaincc(A + 2 * delta, X)
+        + 8 * _scipy_gammaincc(A + delta, X)
+        - 8 * _scipy_gammaincc(A - delta, X)
+        + _scipy_gammaincc(A - 2 * delta, X)
+    ) / (12 * delta)
+
+
+def _gammainc_shape_vjp(ans, a, x):
+    # d P(a, x) / d a = -d Q(a, x) / d a, since P + Q = 1.
+    d_q_da = gammaincc_shape_derivative(a, x)
+    return unbroadcast_f(a, lambda g: -g * d_q_da)
+
+
+def _gammaincc_shape_vjp(ans, a, x):
+    d_q_da = gammaincc_shape_derivative(a, x)
+    return unbroadcast_f(a, lambda g: g * d_q_da)
+
+
+def _gammaincln_shape_vjp(ans, a, x):
+    # d log P / d a = (d P / d a) / P = -(d Q / d a) / P.
+    d_q_da = gammaincc_shape_derivative(a, x)
+    p = _scipy_gammainc(a, x)
+    denominator = _np.clip(p, LOG_EPISILON, 1.0 - LOG_EPISILON)
+    return unbroadcast_f(a, lambda g: -g * d_q_da / denominator)
+
+
+def _gammainccln_shape_vjp(ans, a, x):
+    # d log Q / d a = (d Q / d a) / Q.
+    d_q_da = gammaincc_shape_derivative(a, x)
+    q = _scipy_gammaincc(a, x)
+    denominator = _np.clip(q, LOG_EPISILON, 1.0 - LOG_EPISILON)
+    return unbroadcast_f(a, lambda g: g * d_q_da / denominator)
+
 
 gammainc = primitive(_scipy_gammainc)
 gammaincc = primitive(_scipy_gammaincc)
@@ -131,7 +200,7 @@ def central_difference_of_log(f, argnum=0):
 
 defvjp(
     gammainc,
-    central_difference_of_(gammainc),
+    _gammainc_shape_vjp,
     lambda ans, a, x: unbroadcast_f(
         x, lambda g: g * np.exp(-x + np.log(x) * (a - 1) - gammaln(a))
     ),
@@ -139,7 +208,7 @@ defvjp(
 
 defvjp(
     gammaincc,
-    central_difference_of_(gammaincc),
+    _gammaincc_shape_vjp,
     lambda ans, a, x: unbroadcast_f(
         x, lambda g: -g * np.exp(-x + np.log(x) * (a - 1) - gammaln(a))
     ),
@@ -164,7 +233,7 @@ defvjp(
 
 defvjp(
     gammainccln,
-    central_difference_of_log(gammaincc),
+    _gammainccln_shape_vjp,
     lambda ans, a, x: unbroadcast_f(
         x,
         lambda g: -g
@@ -174,7 +243,7 @@ defvjp(
 
 defvjp(
     gammaincln,
-    central_difference_of_log(gammainc),
+    _gammaincln_shape_vjp,
     lambda ans, a, x: unbroadcast_f(
         x,
         lambda g: g * np.exp(-x + np.log(x) * (a - 1) - gammaln(a) - gammaincln(a, x)),
